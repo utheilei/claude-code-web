@@ -4,6 +4,8 @@
 
 > 原始泄露源码无法直接运行。本仓库修复了启动链路中的多个阻塞问题，使完整的 Ink TUI 交互界面可以在本地工作。
 
+> 并添加web gui前端交互方式，类似deepseek网页版交互，用户体验感更好，告别CMD。
+
 <p align="center">
   <img src="docs/00runtime.png" alt="运行截图" width="800">
 </p>

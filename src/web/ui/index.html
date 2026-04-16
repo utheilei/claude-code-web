@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>claude-code-web</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-title">claude-code-web</div>
+          <div class="brand-subtitle">Web 交互（stream-json）</div>
+        </div>
+        <div class="topbar-right">
+          <span id="conn" class="pill">未连接</span>
+          <button id="btnCancel" class="btn" type="button" disabled>取消</button>
+          <button id="btnKill" class="btn danger" type="button" disabled>结束</button>
+        </div>
+      </header>
+
+      <main class="shell">
+        <section class="chat">
+          <div id="messages" class="messages" aria-label="messages"></div>
+
+          <details class="debug" id="debug">
+            <summary>调试事件（仅用于排查问题）</summary>
+            <pre id="debugLog" class="debug-log"></pre>
+          </details>
+        </section>
+      </main>
+
+      <footer class="composer">
+        <form id="form" class="composer-form" autocomplete="off">
+          <textarea id="input" class="composer-input" rows="2" placeholder="输入后回车发送；Shift+Enter 换行"></textarea>
+          <button id="btnSend" class="btn primary" type="submit" disabled>发送</button>
+        </form>
+      </footer>
+    </div>
+
+    <script src="/vendor/marked.min.js"></script>
+    <script src="/vendor/xss.min.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>
+

@@ -1,17 +1,18 @@
-# Claude Code Haha
+# Claude Code Web
 
-基于 Claude Code 泄露源码修复的**本地可运行版本**，支持接入任意 Anthropic 兼容 API（如 MiniMax、OpenRouter 等）。
+基于 Claude Code 泄露源码修复的**本地可运行版本**，支持接入任意 Anthropic 兼容 API（如 MiniMax，qianwen等）。
 
 > 原始泄露源码无法直接运行。本仓库修复了启动链路中的多个阻塞问题，使完整的 Ink TUI 交互界面可以在本地工作。
 
 > 并添加web gui前端交互方式，类似deepseek网页版交互，用户体验感更好，告别CMD。
 
 <p align="center">
-  <img src="docs/00runtime.png" alt="运行截图" width="800">
+  <img src="docs/web.png" alt="运行截图" width="800">
 </p>
 
 ## 功能
 
+- 完整的Web交互界面（自研），方便用户使用
 - 完整的 Ink TUI 交互界面（与官方 Claude Code 一致）
 - `--print` 无头模式（脚本/CI 场景）
 - 支持 MCP 服务器、插件、Skills
@@ -22,20 +23,80 @@
 
 ## 架构概览
 
-<table>
-  <tr>
-    <td align="center" width="25%"><img src="docs/01-overall-architecture.png" alt="整体架构"><br><b>整体架构</b></td>
-    <td align="center" width="25%"><img src="docs/02-request-lifecycle.png" alt="请求生命周期"><br><b>请求生命周期</b></td>
-    <td align="center" width="25%"><img src="docs/03-tool-system.png" alt="工具系统"><br><b>工具系统</b></td>
-    <td align="center" width="25%"><img src="docs/04-multi-agent.png" alt="多 Agent 架构"><br><b>多 Agent 架构</b></td>
-  </tr>
-  <tr>
-    <td align="center" width="25%"><img src="docs/05-terminal-ui.png" alt="终端 UI"><br><b>终端 UI</b></td>
-    <td align="center" width="25%"><img src="docs/06-permission-security.png" alt="权限与安全"><br><b>权限与安全</b></td>
-    <td align="center" width="25%"><img src="docs/07-services-layer.png" alt="服务层"><br><b>服务层</b></td>
-    <td align="center" width="25%"><img src="docs/08-state-data-flow.png" alt="状态与数据流"><br><b>状态与数据流</b></td>
-  </tr>
-</table>
+浏览器 ↔ WebSocket，子进程 ↔ 标准输入/输出（stdio）。主程序（bin/claude-haha）只认 stdin 上的 stream-json 行，不认 WS。
+
+1. 整体数据流
+浏览器 --WebSocket--> Bun server --stdin 管道--> claude-haha 子进程
+        <--WebSocket--     <--stdout 管道--
+下行（你发消息）：WS 收到 JSON → server.ts 拼成一行 NDJSON → proc.stdin.write(line + '\n')。
+上行（模型/事件）：子进程往 stdout 打 NDJSON → server 按行 JSON.parse → send(ws, { type: 'event', event })。
+也就是说：和主程序交互的是子进程的 stdin，不是 WebSocket。
+
+2. server.ts 里具体在哪儿接 WS、在哪儿写给主程序
+把浏览器消息写进子进程 stdin（用户输入、权限回复、取消等）：
+```
+switch (msg.type) {
+       case 'user': {
+            try {
+              const line = JSON.stringify({
+                type: 'user',
+                session_id: '',
+                message: { role: 'user', content: msg.content },
+                parent_tool_use_id: null,
+              });
+              if (proc.stdin && typeof proc.stdin !== 'number') proc.stdin.write(line + '\n');
+            } catch {
+              // ignore
+            }
+            break;
+       }
+       case 'control_response': {
+            try {
+              const response = msg.allow
+                ? { behavior: 'allow', updatedInput: {} }
+                : { behavior: 'deny', message: 'Rejected by user', interrupt: true };
+              const line = JSON.stringify({
+                type: 'control_response',
+                response: {
+                  request_id: msg.requestId,
+                  subtype: 'success',
+                  response,
+                },
+              });
+              if (proc.stdin && typeof proc.stdin !== 'number') proc.stdin.write(line + '\n');
+              break;
+       }
+}
+```
+子进程 stdout → 再转成 WS 发给浏览器：
+```
+function flushStdoutLines(ws: any, session: Session) {
+  for (;;) {
+    const idx = session.stdoutBuffer.indexOf('\n');
+    if (idx === -1) break;
+    const line = session.stdoutBuffer.slice(0, idx).trimEnd();
+    session.stdoutBuffer = session.stdoutBuffer.slice(idx + 1);
+    if (!line) continue;
+    try {
+      const event = JSON.parse(line);
+      send(ws, { type: 'event', event });
+```
+3. 主程序「在哪儿接收」这些消息？
+主程序是 --input-format=stream-json 启动的 CLI。入口里在非 TTY 且为 stream-json 时，输入源就是 process.stdin（即上面管道接到的那一端）：
+```
+async function getInputPrompt(prompt: string, inputFormat: 'text' | 'stream-json'): Promise<string | AsyncIterable<string>> {
+  if (!process.stdin.isTTY &&
+  // Input hijacking breaks MCP.
+  !process.argv.includes('mcp')) {
+    if (inputFormat === 'stream-json') {
+      return process.stdin;
+```
+后面 StructuredIO 会按行读这个流，解析成 user / control_response 等（与 server.ts 写入的 JSON 格式对应）。没有任何「在主程序里监听 WebSocket」的逻辑；WS 只存在于 web/server.ts 的 Bun serve 里。
+
+4. 总结
+层级	作用
+Bun web/server.ts	WebSocket ↔ 浏览器；把 WS 消息转成 stdin 行 喂给子进程；把子进程 stdout 行 转回 WS。
+claude-haha 子进程	只从 process.stdin 读 stream-json，往 stdout 写 stream-json（print.ts / structuredIO 等）。
 
 ---
 
@@ -84,8 +145,13 @@ CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 ### 3. 启动
 
 ```bash
+# Web模式（完整界面）
+windows ./bin/claude-haha-web.cmd
+并在浏览器请求 http://127.0.0.1:8787/
+
 # 交互 TUI 模式（完整界面）
-./bin/claude-haha
+windows ./bin/claude-haha-cmd
+linux ./bin/claude-haha
 
 # 无头模式（单次问答）
 ./bin/claude-haha -p "your prompt here"
@@ -144,37 +210,77 @@ CLAUDE_CODE_FORCE_RECOVERY_CLI=1 ./bin/claude-haha
 ## 项目结构
 
 ```
-bin/claude-haha          # 入口脚本
-preload.ts               # Bun preload（设置 MACRO 全局变量）
-.env.example             # 环境变量模板
-src/
-├── entrypoints/cli.tsx  # CLI 主入口
-├── main.tsx             # TUI 主逻辑（Commander.js + React/Ink）
-├── localRecoveryCli.ts  # 降级 Recovery CLI
-├── setup.ts             # 启动初始化
-├── screens/REPL.tsx     # 交互 REPL 界面
-├── ink/                 # Ink 终端渲染引擎
-├── components/          # UI 组件
-├── tools/               # Agent 工具（Bash, Edit, Grep 等）
-├── commands/            # 斜杠命令（/commit, /review 等）
-├── skills/              # Skill 系统
-├── services/            # 服务层（API, MCP, OAuth 等）
-├── hooks/               # React hooks
-└── utils/               # 工具函数
+claude-code-web/
+├── .git/
+├── bin/                    # 可执行入口脚本
+├── docs/                   # 文档与配图
+├── node_modules/           # 依赖（略）
+├── src/                    # 主源码
+├── stubs/                  # 类型/构建桩
+├── .env / .env.example
+├── package.json
+├── bun.lock / bunfig.toml
+├── tsconfig.json
+├── preload.ts
+├── README.md
+└── …
 ```
-
+src/
+```
+src/
+├── main.tsx
+├── QueryEngine.ts
+├── commands.ts / tools.ts / …
+├── assistant/
+├── bootstrap/
+├── bridge/
+├── buddy/
+├── cli/
+├── commands/               # 大量子命令（子目录很多）
+├── components/
+├── entrypoints/            # web.ts / cli.tsx / mcp.ts / sdk/ …
+├── services/
+├── utils/
+├── web/                    # 本地 Web UI（见下）
+└── …                       # 其它业务目录（体量很大）
+```
+src/web/（当前 Web 相关，完整展开）
+```
+src/web/
+├── protocol.ts
+├── server.ts
+├── sessionList.ts
+├── transcript.ts
+└── ui/
+    ├── app.js
+    ├── index.html
+    ├── styles.css
+    ├── marked.min.js
+    └── xss.min.js
+```
+src/entrypoints/
+```
+entrypoints/
+├── web.ts
+├── cli.tsx
+├── mcp.ts
+├── init.ts
+├── agentSdkTypes.ts
+├── sandboxTypes.ts
+└── sdk/             # 各类 generated / 类型定义
+```
 ---
 
 ## 技术栈
 
-| 类别 | 技术 |
-|------|------|
-| 运行时 | [Bun](https://bun.sh) |
-| 语言 | TypeScript |
+| 类别 | 技术                                                 |
+|------|----------------------------------------------------|
+| 运行时 | [Bun](https://bun.sh)                              |
+| 语言 | TypeScript/Html/Js                                 |
 | 终端 UI | React + [Ink](https://github.com/vadimdemedes/ink) |
-| CLI 解析 | Commander.js |
-| API | Anthropic SDK |
-| 协议 | MCP, LSP |
+| CLI 解析 | Commander.js                                       |
+| API | Anthropic SDK                                      |
+| 协议 | MCP, LSP                                           |
 
 ---
 

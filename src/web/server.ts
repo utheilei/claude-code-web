@@ -40,6 +40,9 @@ function spawnCliStreamJson(): ReturnType<typeof Bun.spawn> {
     '--output-format=stream-json',
     '--verbose',
     '--replay-user-messages',
+    // Emit can_use_tool control_request on stdout so the Web UI can show allow/deny.
+    // Without stdio here, permissions resolve only via hasPermissionsToUseTool (no SDK prompt).
+    '--permission-prompt-tool=stdio',
   ];
 
   const cmd =

@@ -1,0 +1,69 @@
+主程序里没有接 WebSocket。web/server.ts 做的是：浏览器 ↔ WebSocket，子进程 ↔ 标准输入/输出（stdio）。主程序（bin/claude-haha）只认 stdin 上的 stream-json 行，不认 WS。
+
+1. 整体数据流
+浏览器 --WebSocket--> Bun server --stdin 管道--> claude-haha 子进程
+        <--WebSocket--     <--stdout 管道--
+下行（你发消息）：WS 收到 JSON → server.ts 拼成一行 NDJSON → proc.stdin.write(line + '\n')。
+上行（模型/事件）：子进程往 stdout 打 NDJSON → server 按行 JSON.parse → send(ws, { type: 'event', event })。
+也就是说：和主程序交互的是子进程的 stdin，不是 WebSocket。
+
+2. server.ts 里具体在哪儿接 WS、在哪儿写给主程序
+把浏览器消息写进子进程 stdin（用户输入、权限回复、取消等）：
+
+        switch (msg.type) {
+          case 'user': {
+            try {
+              const line = JSON.stringify({
+                type: 'user',
+                session_id: '',
+                message: { role: 'user', content: msg.content },
+                parent_tool_use_id: null,
+              });
+              if (proc.stdin && typeof proc.stdin !== 'number') proc.stdin.write(line + '\n');
+            } catch {
+              // ignore
+            }
+            break;
+          }
+          case 'control_response': {
+            try {
+              const response = msg.allow
+                ? { behavior: 'allow', updatedInput: {} }
+                : { behavior: 'deny', message: 'Rejected by user', interrupt: true };
+              const line = JSON.stringify({
+                type: 'control_response',
+                response: {
+                  request_id: msg.requestId,
+                  subtype: 'success',
+                  response,
+                },
+              });
+              if (proc.stdin && typeof proc.stdin !== 'number') proc.stdin.write(line + '\n');
+子进程 stdout → 再转成 WS 发给浏览器：
+
+function flushStdoutLines(ws: any, session: Session) {
+  for (;;) {
+    const idx = session.stdoutBuffer.indexOf('\n');
+    if (idx === -1) break;
+    const line = session.stdoutBuffer.slice(0, idx).trimEnd();
+    session.stdoutBuffer = session.stdoutBuffer.slice(idx + 1);
+    if (!line) continue;
+    try {
+      const event = JSON.parse(line);
+      send(ws, { type: 'event', event });
+3. 主程序「在哪儿接收」这些消息？
+主程序是 --input-format=stream-json 启动的 CLI。入口里在非 TTY 且为 stream-json 时，输入源就是 process.stdin（即上面管道接到的那一端）：
+
+async function getInputPrompt(prompt: string, inputFormat: 'text' | 'stream-json'): Promise<string | AsyncIterable<string>> {
+  if (!process.stdin.isTTY &&
+  // Input hijacking breaks MCP.
+  !process.argv.includes('mcp')) {
+    if (inputFormat === 'stream-json') {
+      return process.stdin;
+后面 StructuredIO 会按行读这个流，解析成 user / control_response 等（与 server.ts 写入的 JSON 格式对应）。没有任何「在主程序里监听 WebSocket」的逻辑；WS 只存在于 web/server.ts 的 Bun serve 里。
+
+4. 一句话
+层级	作用
+Bun web/server.ts	WebSocket ↔ 浏览器；把 WS 消息转成 stdin 行 喂给子进程；把子进程 stdout 行 转回 WS。
+claude-haha 子进程	只从 process.stdin 读 stream-json，往 stdout 写 stream-json（print.ts / structuredIO 等）。
+所以：主程序接收的是「管道进来的 stdin」，不是 WS；WS 只在 server 进程里。

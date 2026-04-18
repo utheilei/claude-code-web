@@ -37,6 +37,89 @@
     el.innerHTML = filterXSS(html);
   }
 
+  /**
+   * Anthropic-style content: string | Array<{ type, text?, thinking?, ... }>
+   */
+  function assistantContentToMarkdown(content) {
+    if (content == null) return '';
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return String(content);
+    const parts = [];
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'text' && block.text != null && block.text !== '') {
+        parts.push(String(block.text));
+      } else if (block.type === 'thinking') {
+        const raw = block.thinking ?? block.text ?? '';
+        if (raw) {
+          const quoted = String(raw)
+            .split('\n')
+            .map((line) => `> ${line}`)
+            .join('\n');
+          parts.push(`> **Thinking**\n${quoted}`);
+        }
+      }
+    }
+    return parts.join('\n\n');
+  }
+
+  /**
+   * User message content: string | Array<{ type: 'text' | 'tool_result', ... }>
+   */
+  function userMessageContentToMarkdown(content) {
+    if (content == null) return '';
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return String(content);
+    const parts = [];
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'text' && block.text != null && block.text !== '') {
+        parts.push(String(block.text));
+      } else if (block.type === 'tool_result') {
+        const err = block.is_error ? '（错误）' : '';
+        const id = block.tool_use_id ? ` \`${block.tool_use_id}\`` : '';
+        const body = block.content != null ? String(block.content) : '';
+        parts.push(`**工具结果${err}**${id}\n\n\`\`\`text\n${body}\n\`\`\``);
+      }
+    }
+    return parts.join('\n\n');
+  }
+
+  function userBubbleTitle(content) {
+    if (typeof content === 'string') return '你';
+    if (!Array.isArray(content)) return '你';
+    const hasText = content.some((b) => b && b.type === 'text' && String(b.text || '').trim());
+    const hasTool = content.some((b) => b && b.type === 'tool_result');
+    if (hasTool && !hasText) return '工具结果';
+    return '你';
+  }
+
+  function toolUseResultEventToMarkdown(toolUseResult) {
+    if (!toolUseResult || typeof toolUseResult !== 'object') return '';
+    const t = toolUseResult;
+    const filePath =
+      t.filePath != null && String(t.filePath).trim() !== ''
+        ? String(t.filePath)
+        : '';
+    const code = '工具调用成功';
+    if (!filePath && !code.trim()) return '';
+    const parts = [];
+    if (filePath) parts.push(`**文件** \`${filePath}\``);
+    if (code.trim()) {
+      const lang = filePath ? guessCodeLangFromPath(filePath) : 'text';
+      parts.push(`\`\`\`${lang}\n${code}\n\`\`\``);
+    }
+    return parts.join('\n\n');
+  }
+
+  function guessCodeLangFromPath(filePath) {
+    const m = String(filePath).toLowerCase().match(/\.([a-z0-9]+)$/i);
+    if (!m) return 'text';
+    const ext = m[1];
+    const map = { cpp: 'cpp', cc: 'cpp', cxx: 'cpp', h: 'cpp', py: 'python', js: 'javascript', ts: 'typescript', json: 'json', md: 'markdown' };
+    return map[ext] || 'text';
+  }
+
   function addBubble({ role, title, markdown }) {
     const row = document.createElement('div');
     row.className = `row ${role}`;
@@ -140,14 +223,25 @@
           appendDebug(event);
 
           if (event?.type === 'user') {
-            const content = event?.message?.content ?? '';
-            if (content) addBubble({ role: 'user', title: '你', markdown: content });
+            let markdown = userMessageContentToMarkdown(event?.message?.content);
+            if (!markdown.trim() && event?.tool_use_result) {
+              markdown = toolUseResultEventToMarkdown(event.tool_use_result);
+            }
+            if (markdown.trim()) {
+              addBubble({
+                role: 'user',
+                title: userBubbleTitle(event?.message?.content),
+                markdown,
+              });
+            }
             break;
           }
 
           if (event?.type === 'assistant') {
-            const content = event?.message?.content ?? event?.message?.text ?? '';
-            if (content) addBubble({ role: 'assistant', title: 'Claude', markdown: content });
+            const markdown = assistantContentToMarkdown(
+              event?.message?.content ?? event?.message?.text,
+            );
+            if (markdown) addBubble({ role: 'assistant', title: 'Claude', markdown });
             break;
           }
 

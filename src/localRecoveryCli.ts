@@ -114,6 +114,36 @@ async function readPromptFromStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8').trim()
 }
 
+/** What the Anthropic SDK will use when `baseURL` is omitted (see @anthropic-ai/sdk client.mjs). */
+const SDK_DEFAULT_ANTHROPIC_HOST = 'https://api.anthropic.com'
+
+function describeApiBaseForUser(): string {
+  const raw = process.env.ANTHROPIC_BASE_URL?.trim()
+  if (raw) return raw
+  return `${SDK_DEFAULT_ANTHROPIC_HOST} (no ANTHROPIC_BASE_URL — often unreachable from mainland China; set https://dashscope.aliyuncs.com/apps/anthropic)`
+}
+
+function formatRequestError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  const lines = [error.message]
+  const cause =
+    'cause' in error && error.cause != null ? error.cause : undefined
+  if (cause instanceof Error) {
+    lines.push(`  cause: ${cause.message}`)
+  } else if (cause !== undefined) {
+    lines.push(`  cause: ${String(cause)}`)
+  }
+  if (
+    error.message === 'Connection error.' ||
+    error.name === 'APIConnectionError'
+  ) {
+    lines.push(
+      '  hint: fetch failed before HTTP response — check network/TLS/proxy, or set ANTHROPIC_BASE_URL to the API host only (e.g. https://dashscope.aliyuncs.com/apps/anthropic without /v1/messages).',
+    )
+  }
+  return lines.join('\n')
+}
+
 function getSystemPrompt(
   systemPrompt: string | undefined,
   appendSystemPrompt: string | undefined,
@@ -177,12 +207,21 @@ async function run(): Promise<void> {
     maxRetries: 0,
   })
 
-  const response = await client.messages.create({
-    model,
-    max_tokens: 4096,
-    system: getSystemPrompt(parsed.systemPrompt, parsed.appendSystemPrompt),
-    messages: [{ role: 'user', content: prompt }],
-  })
+  process.stderr.write(`api base: ${describeApiBaseForUser()}\n`)
+
+  let response
+  try {
+    response = await client.messages.create({
+      model,
+      max_tokens: 4096,
+      system: getSystemPrompt(parsed.systemPrompt, parsed.appendSystemPrompt),
+      messages: [{ role: 'user', content: prompt }],
+    })
+  } catch (error) {
+    process.stderr.write(`${formatRequestError(error)}\n`)
+    process.exitCode = 1
+    return
+  }
 
   if (parsed.outputFormat === 'json') {
     process.stdout.write(`${JSON.stringify(response, null, 2)}\n`)
@@ -240,7 +279,7 @@ async function runInteractive(parsed: {
   })
 
   process.stdout.write(
-    `Claude Haha local interactive mode\nmodel: ${model}\ncommands: /exit, /clear\n\n`,
+    `Claude Haha local interactive mode\nmodel: ${model}\napi base: ${describeApiBaseForUser()}\ncommands: /exit, /clear\n\n`,
   )
   rl.prompt()
 
@@ -276,9 +315,7 @@ async function runInteractive(parsed: {
       process.stdout.write(`claude> ${text}\n\n`)
       messages.push({ role: 'assistant', content: text })
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : String(error)
-      process.stderr.write(`error: ${message}\n`)
+      process.stderr.write(`error:\n${formatRequestError(error)}\n`)
     }
     rl.prompt()
   }

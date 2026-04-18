@@ -3,6 +3,9 @@ import { createReadStream, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { safeParseClientMessage, type ServerToClientMessage } from './protocol.js';
+import { getWebSessionsForCurrentProject } from './sessionList.js';
+import { getWebTranscriptEvents } from './transcript.js';
+import { validateUuid } from '../utils/uuid.js';
 
 type StartWebServerOptions = {
   hostname: string;
@@ -13,12 +16,13 @@ type Session = {
   id: string;
   proc: ReturnType<typeof Bun.spawn> | null;
   stdoutBuffer: string;
+  /** 已处理 hello 并启动过 CLI（含新会话与 resume） */
+  cliStarted: boolean;
 };
 
 const sessions = new Map<string, Session>();
 
 function uiPath(...parts: string[]) {
-  // src/web/server.ts -> src/web/ui/*
   const here = fileURLToPath(new URL('.', import.meta.url));
   return join(here, 'ui', ...parts);
 }
@@ -31,7 +35,7 @@ function send(ws: any, msg: ServerToClientMessage) {
   ws.send(JSON.stringify(msg));
 }
 
-function spawnCliStreamJson(): ReturnType<typeof Bun.spawn> {
+function spawnCliStreamJson(resumeSessionId?: string): ReturnType<typeof Bun.spawn> {
   const cwd = process.cwd();
   const env = { ...process.env, CLAUDE_CODE_ENTRYPOINT: 'web' };
 
@@ -39,11 +43,11 @@ function spawnCliStreamJson(): ReturnType<typeof Bun.spawn> {
     '--input-format=stream-json',
     '--output-format=stream-json',
     '--verbose',
-    '--replay-user-messages',
-    // Emit can_use_tool control_request on stdout so the Web UI can show allow/deny.
-    // Without stdio here, permissions resolve only via hasPermissionsToUseTool (no SDK prompt).
     '--permission-prompt-tool=stdio',
   ];
+  if (resumeSessionId) {
+    args.push('--resume', resumeSessionId);
+  }
 
   const cmd =
     process.platform === 'win32'
@@ -57,6 +61,29 @@ function spawnCliStreamJson(): ReturnType<typeof Bun.spawn> {
     stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'pipe',
+  });
+}
+
+function attachCliProcess(
+  ws: any,
+  session: Session,
+  proc: ReturnType<typeof Bun.spawn>,
+): void {
+  session.proc = proc;
+  send(ws, { type: 'status', data: '后端进程已启动（stream-json）' });
+
+  if (proc.stdout && typeof proc.stdout !== 'number') {
+    void pumpStream(proc.stdout, text => {
+      session.stdoutBuffer += text;
+      flushStdoutLines(ws, session);
+    });
+  }
+  if (proc.stderr && typeof proc.stderr !== 'number') {
+    void pumpStream(proc.stderr, text => send(ws, { type: 'stderr', data: text }));
+  }
+  void proc.exited.then(code => {
+    send(ws, { type: 'exit', code });
+    send(ws, { type: 'status', data: '后端进程已退出（你可以刷新页面重连）' });
   });
 }
 
@@ -92,7 +119,6 @@ function flushStdoutLines(ws: any, session: Session) {
       const event = JSON.parse(line);
       send(ws, { type: 'event', event });
     } catch {
-      // Preserve raw non-json lines (should be rare; stream-json guard diverts most to stderr)
       send(ws, { type: 'event', event: { type: 'raw', data: line }, raw: line });
     }
   }
@@ -106,29 +132,19 @@ export async function startWebServer({ hostname, port }: StartWebServerOptions):
     websocket: {
       open(ws) {
         const sessionId = randomUUID();
-        const session: Session = { id: sessionId, proc: null, stdoutBuffer: '' };
+        const session: Session = {
+          id: sessionId,
+          proc: null,
+          stdoutBuffer: '',
+          cliStarted: false,
+        };
         sessions.set(sessionId, session);
         (ws as any).__session = session;
 
         send(ws, { type: 'ready', sessionId });
-        send(ws, { type: 'status', data: '已连接，正在启动后端进程…' });
-
-        const proc = spawnCliStreamJson();
-        session.proc = proc;
-        send(ws, { type: 'status', data: '后端进程已启动（stream-json）' });
-
-        if (proc.stdout && typeof proc.stdout !== 'number') {
-          void pumpStream(proc.stdout, (text) => {
-            session.stdoutBuffer += text;
-            flushStdoutLines(ws, session);
-          });
-        }
-        if (proc.stderr && typeof proc.stderr !== 'number') {
-          void pumpStream(proc.stderr, (text) => send(ws, { type: 'stderr', data: text }));
-        }
-        void proc.exited.then((code) => {
-          send(ws, { type: 'exit', code });
-          send(ws, { type: 'status', data: '后端进程已退出（你可以刷新页面重连）' });
+        send(ws, {
+          type: 'status',
+          data: '已连接，发送 hello 后启动 CLI…',
         });
       },
       message(ws, raw) {
@@ -143,16 +159,36 @@ export async function startWebServer({ hostname, port }: StartWebServerOptions):
         const msg = safeParseClientMessage(text);
         if (!msg) return;
 
-        // We store sessionId client-side; for minimal server, tie proc to this ws instance via a symbol.
-        const s = (ws as any).__session as Session | undefined;
+        let s = (ws as any).__session as Session | undefined;
         if (!s) {
-          // First message can attach the session
-          if (msg.type === 'hello') {
-            const found = msg.sessionId ? sessions.get(msg.sessionId) : null;
+          if (msg.type === 'hello' && msg.sessionId) {
+            const found = sessions.get(msg.sessionId);
             if (found) (ws as any).__session = found;
+            s = (ws as any).__session as Session | undefined;
           }
+          if (!s) return;
+        }
+
+        if (msg.type === 'hello') {
+          if (s.cliStarted) return;
+          s.cliStarted = true;
+          let resumeId: string | undefined;
+          if (msg.resume != null && msg.resume.trim() !== '') {
+            const cand = msg.resume.trim();
+            if (validateUuid(cand)) {
+              resumeId = cand;
+            } else {
+              send(ws, {
+                type: 'status',
+                data: 'resume 不是合法 UUID，已以新会话启动。',
+              });
+            }
+          }
+          const proc = spawnCliStreamJson(resumeId);
+          attachCliProcess(ws, s, proc);
           return;
         }
+
         const proc = s.proc;
         if (!proc) return;
 
@@ -165,7 +201,8 @@ export async function startWebServer({ hostname, port }: StartWebServerOptions):
                 message: { role: 'user', content: msg.content },
                 parent_tool_use_id: null,
               });
-              if (proc.stdin && typeof proc.stdin !== 'number') proc.stdin.write(line + '\n');
+              if (proc.stdin && typeof proc.stdin !== 'number')
+                proc.stdin.write(line + '\n');
             } catch {
               // ignore
             }
@@ -184,7 +221,8 @@ export async function startWebServer({ hostname, port }: StartWebServerOptions):
                   response,
                 },
               });
-              if (proc.stdin && typeof proc.stdin !== 'number') proc.stdin.write(line + '\n');
+              if (proc.stdin && typeof proc.stdin !== 'number')
+                proc.stdin.write(line + '\n');
             } catch {
               // ignore
             }
@@ -192,13 +230,13 @@ export async function startWebServer({ hostname, port }: StartWebServerOptions):
           }
           case 'cancel': {
             try {
-              // Send interrupt control_request (structuredIO/print.ts will abort current turn).
               const line = JSON.stringify({
                 type: 'control_request',
                 request_id: randomUUID(),
                 request: { subtype: 'interrupt' },
               });
-              if (proc.stdin && typeof proc.stdin !== 'number') proc.stdin.write(line + '\n');
+              if (proc.stdin && typeof proc.stdin !== 'number')
+                proc.stdin.write(line + '\n');
             } catch {
               // ignore
             }
@@ -212,8 +250,6 @@ export async function startWebServer({ hostname, port }: StartWebServerOptions):
             }
             break;
           }
-          case 'hello':
-            break;
         }
       },
       close(ws) {
@@ -232,6 +268,29 @@ export async function startWebServer({ hostname, port }: StartWebServerOptions):
     async fetch(req, server) {
       const url = new URL(req.url);
 
+      const transcriptMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/transcript$/);
+      if (transcriptMatch && req.method === 'GET') {
+        const sessionId = decodeURIComponent(transcriptMatch[1]);
+        try {
+          const events = await getWebTranscriptEvents(sessionId);
+          return Response.json({ events });
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          const status = message.includes('not found') || message.includes('Invalid') ? 404 : 500;
+          return Response.json({ error: message }, { status });
+        }
+      }
+
+      if (url.pathname === '/api/sessions' && req.method === 'GET') {
+        try {
+          const sessionRows = await getWebSessionsForCurrentProject();
+          return Response.json({ sessions: sessionRows });
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          return Response.json({ error: message }, { status: 500 });
+        }
+      }
+
       if (url.pathname === '/ws') {
         const ok = server.upgrade(req);
         return ok ? undefined! : new Response('WebSocket upgrade failed', { status: 400 });
@@ -241,7 +300,6 @@ export async function startWebServer({ hostname, port }: StartWebServerOptions):
         return Response.json({ ok: true });
       }
 
-      // Minimal vendor bundle (no frontend build step)
       if (url.pathname === '/vendor/marked.min.js') {
         const file = nodeModulesPath('marked', 'marked.min.js');
         if (!existsSync(file)) return new Response('Not found', { status: 404 });
@@ -257,7 +315,6 @@ export async function startWebServer({ hostname, port }: StartWebServerOptions):
         });
       }
 
-      // Static UI
       const pathname = url.pathname === '/' ? '/index.html' : url.pathname;
       const file = uiPath(pathname.replace(/^\//, ''));
       if (!existsSync(file)) return new Response('Not found', { status: 404 });
@@ -278,7 +335,5 @@ export async function startWebServer({ hostname, port }: StartWebServerOptions):
     },
   });
 
-  // biome-ignore lint/suspicious/noConsole:: CLI-like startup message for dev
   console.log(`Web UI: http://${server.hostname}:${server.port}`);
 }
-

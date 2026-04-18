@@ -1,5 +1,5 @@
 export type ClientToServerMessage =
-  | { type: 'hello'; sessionId?: string }
+  | { type: 'hello'; sessionId?: string; resume?: string }
   | { type: 'user'; content: string }
   | { type: 'control_response'; requestId: string; allow: boolean }
   | { type: 'cancel' }
@@ -20,7 +20,12 @@ export function safeParseClientMessage(raw: string): ClientToServerMessage | nul
     switch (type) {
       case 'hello':
         if ((msg as any).sessionId != null && typeof (msg as any).sessionId !== 'string') return null;
-        return { type: 'hello', sessionId: (msg as any).sessionId };
+        if ((msg as any).resume != null && typeof (msg as any).resume !== 'string') return null;
+        return {
+          type: 'hello',
+          sessionId: (msg as any).sessionId,
+          resume: (msg as any).resume,
+        };
       case 'input':
         return null;
       case 'user':

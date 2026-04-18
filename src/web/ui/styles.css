@@ -1,5 +1,5 @@
 :root {
-  color-scheme: light dark;
+  color-scheme: dark;
   /* Neutral dark gray theme (base ~ rgb(24,24,24)) */
   --bg: rgb(24, 24, 24);
   --bg2: rgb(18, 18, 18);
@@ -11,10 +11,75 @@
   --primary: rgb(78, 142, 255);
   --danger: rgb(255, 77, 90);
   --shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  --scrollbar-track: rgba(0, 0, 0, 0.45);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
+  --scrollbar-corner: rgba(0, 0, 0, 0.45);
 }
 
 * {
   box-sizing: border-box;
+}
+
+/* 深色主题滚动条：Firefox */
+.messages,
+.session-list,
+.debug-log,
+.tool-card pre,
+.content pre,
+.composer-input {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+/* WebKit / Chromium / Safari / Edge */
+.messages::-webkit-scrollbar,
+.session-list::-webkit-scrollbar,
+.debug-log::-webkit-scrollbar,
+.tool-card pre::-webkit-scrollbar,
+.content pre::-webkit-scrollbar,
+.composer-input::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.messages::-webkit-scrollbar-track,
+.session-list::-webkit-scrollbar-track,
+.debug-log::-webkit-scrollbar-track,
+.tool-card pre::-webkit-scrollbar-track,
+.content pre::-webkit-scrollbar-track,
+.composer-input::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+  border-radius: 8px;
+}
+
+.messages::-webkit-scrollbar-thumb,
+.session-list::-webkit-scrollbar-thumb,
+.debug-log::-webkit-scrollbar-thumb,
+.tool-card pre::-webkit-scrollbar-thumb,
+.content pre::-webkit-scrollbar-thumb,
+.composer-input::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.messages::-webkit-scrollbar-thumb:hover,
+.session-list::-webkit-scrollbar-thumb:hover,
+.debug-log::-webkit-scrollbar-thumb:hover,
+.tool-card pre::-webkit-scrollbar-thumb:hover,
+.content pre::-webkit-scrollbar-thumb:hover,
+.composer-input::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.messages::-webkit-scrollbar-corner,
+.session-list::-webkit-scrollbar-corner,
+.debug-log::-webkit-scrollbar-corner {
+  background: var(--scrollbar-corner);
 }
 
 html,
@@ -33,7 +98,101 @@ body {
 .app {
   height: 100%;
   display: grid;
-  grid-template-rows: auto 1fr auto;
+  grid-template-rows: auto 1fr;
+  min-height: 0;
+}
+
+.body-row {
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+}
+
+.session-sidebar {
+  width: 260px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  background: rgba(18, 18, 18, 0.65);
+}
+
+.session-sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.session-sidebar-title {
+  color: var(--text);
+}
+
+.session-sidebar--busy {
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.btn.small {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.session-list {
+  flex: 1;
+  overflow: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-item {
+  text-align: left;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.session-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.session-item.active {
+  border-color: rgba(78, 142, 255, 0.45);
+  background: rgba(78, 142, 255, 0.12);
+}
+
+.session-item-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-item-time {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.main-stack {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .topbar {
@@ -82,13 +241,15 @@ body {
 }
 
 .shell {
+  flex: 1;
   overflow: hidden;
   padding: 18px 16px;
+  min-height: 0;
 }
 
 .chat {
   height: 100%;
-  width: 90%;
+  width: 100%;
   margin: 0 auto;
   display: grid;
   grid-template-rows: 1fr auto;

@@ -1,0 +1,41 @@
+src/tasks.ts 是一个任务注册与路由模块，核心作用是把所有可用的 Task 收集起来，供其他代码查询使用。
+
+结构拆解
+1. 固定导入的核心任务（1-7 行）
+import { DreamTask } from './tasks/DreamTask/DreamTask.js'
+import { LocalAgentTask } from './tasks/LocalAgentTask/LocalAgentTask.js'
+import { LocalShellTask } from './tasks/LocalShellTask/LocalShellTask.js'
+import { RemoteAgentTask } from './tasks/RemoteAgentTask/RemoteAgentTask.js'
+四个任务始终可用：
+
+任务	含义
+LocalShellTask	本地 Shell 命令执行
+LocalAgentTask	本地 Agent（子代理）
+RemoteAgentTask	远程 Agent
+DreamTask	"Dream" 模式任务（推测为异步/后台规划类）
+2. 条件加载的可选任务（8-15 行）
+const LocalWorkflowTask = feature('WORKFLOW_SCRIPTS')
+  ? require('./tasks/LocalWorkflowTask/LocalWorkflowTask.js').LocalWorkflowTask
+  : null
+const MonitorMcpTask = feature('MONITOR_TOOL')
+  ? require('./tasks/MonitorMcpTask/MonitorMcpTask.js').MonitorMcpTask
+  : null
+通过 bun:bundle 的 feature() 判断编译/运行时是否启用了某功能标志
+使用 require 而非 import 实现懒加载——只有启用时才真正加载模块
+eslint-disable @typescript-eslint/no-require-imports 用于绕过 lint 规则
+可选任务	功能标志
+LocalWorkflowTask	WORKFLOW_SCRIPTS
+MonitorMcpTask	MONITOR_TOOL
+3. getAllTasks() — 获取全部任务（22-32 行）
+返回一个数组，包含 4 个固定任务 + 2 个可选任务（若启用）。注释说明这里用函数返回而非顶层 const 数组，是为了避免循环依赖。
+
+4. getTaskByType(type) — 按类型查找（37-39 行）
+根据 TaskType 从所有任务中 find 匹配的项，返回 Task | undefined。这是路由/分发的核心——调用方传入一个类型，拿到对应的 Task 实现。
+
+在整体架构中的位置
+tools.ts ──┐
+           ├──> getAllTasks() ──> 所有 Task 实例
+tasks.ts ──┘
+                     │
+                     └──> getTaskByType(type) ──> 具体 Task 处理逻辑
+它与 tools.ts 对称——tools.ts 注册所有可用工具（Tool），tasks.ts 注册所有可用任务（Task），两者都是"注册表 + 查找"模式。
